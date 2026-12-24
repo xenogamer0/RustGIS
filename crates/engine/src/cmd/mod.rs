@@ -295,6 +295,16 @@ pub(crate) fn ps<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
 }
 
+/// Optional text, such as a field's name: `None` when `k` isn't given (or is null), an error naming
+/// it and its value when it isn't text. [`ps`] reads such a value as one not given.
+pub(crate) fn optional_text<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(other) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be text, not {other}"))),
+    }
+}
+
 pub(crate) fn f(p: &Value, k: &str) -> Option<f64> {
     p.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).filter(|x: &f64| x.is_finite())
 }

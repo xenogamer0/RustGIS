@@ -23826,6 +23826,44 @@ fn repair_source_checks_only_the_case_folded_field_a_name_reads() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// The refusal of `command` for each value that isn't text given as `key`, with the project left as
+/// it was. A null is the same as leaving it out, so it isn't refused for what it is.
+fn refuses_a_field_that_is_not_text(s: &mut Session, command: &str, key: &str, params: &Value) {
+    let before = serde_json::to_value(&s.project).unwrap();
+    let depth = s.undo_depth();
+    for value in [json!(7), json!(true), json!(["name"]), json!({"name": "name"})] {
+        let mut p = params.clone();
+        p[key] = value.clone();
+        let error = s.run(command, &p).expect_err(&format!("{command} took {key} {value}"));
+        assert_eq!(error, format!("[error.invalid-parameter] {key} must be text, not {value}"), "{command}");
+        assert_eq!(s.undo_depth(), depth, "{command}");
+    }
+    assert_eq!(serde_json::to_value(&s.project).unwrap(), before, "{command}");
+    let mut p = params.clone();
+    p[key] = Value::Null;
+    s.run(command, &p).unwrap_or_else(|e| panic!("{command} refused a null {key}: {e}"));
+}
+
+#[test]
+fn an_optional_field_that_is_not_text_is_refused() {
+    // #5601: each ran as if no field was given, without a word.
+    let mut s = world();
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    refuses_a_field_that_is_not_text(&mut s, "analysis.simulate", "field", &json!({"layer": "Countries", "count": 3, "seed": 1}));
+    refuses_a_field_that_is_not_text(&mut s, "data.convert", "nameField", &json!({"layer": "Cities", "format": "kml"}));
+    refuses_a_field_that_is_not_text(&mut s, "layout.series", "nameField", &json!({"layer": "Countries"}));
+    refuses_a_field_that_is_not_text(&mut s, "layer.symbology", "field", &json!({"layer": "Countries", "type": "unique"}));
+
+    let mut s = timed_events();
+    refuses_a_field_that_is_not_text(&mut s, "time.bind", "field", &json!({"layer": "Events"}));
+
+    let dir = std::env::temp_dir().join(format!("rustgis-field-text-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = mixed_mesh_session();
+    refuses_a_field_that_is_not_text(&mut s, "share.export3d", "heightField", &json!({"path": dir.join("m.stl")}));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn deleting_a_field_is_refused_while_the_time_slider_reads_it() {
     // #2147: without its field the time slider showed every row, whatever its window.

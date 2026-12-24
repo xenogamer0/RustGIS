@@ -13,7 +13,7 @@ use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as A
 use rustgis_geom::{Coord, Extent};
 use serde_json::{Value, json};
 
-use super::{b, f, ps};
+use super::{b, f, optional_text, ps};
 use crate::project::{Model, ModelStep};
 use crate::{CmdResult, CommandSpec as C, OffTheWindow, OnACopy, Session};
 
@@ -4713,12 +4713,7 @@ impl RouteInput {
             return Err("routes run over a line layer".into());
         }
         let name = out_name(p, format!("Route on {}", l.name))?;
-        let cost_name = match p.get("costField") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(name)) => Some(name.as_str()),
-            Some(other) => return Err(ErrorCode::InvalidParameter.message(format!("costField must be text, not {other}"))),
-        };
-        let cost = cost_name
+        let cost = optional_text(p, "costField")?
             .map(|n| l.dataset.field_index(n).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{n}'"))))
             .transpose()?;
         let joins = network::Joins::read(&l.dataset, p)?;
@@ -5120,7 +5115,7 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     }
     let source = l.name.clone();
     let seed = f(p, "seed").map_or(42, |v| v.max(0.0) as u64);
-    let pts: Vec<(usize, Coord)> = match ps(p, "field") {
+    let pts: Vec<(usize, Coord)> = match optional_text(p, "field")? {
         Some(fname) => {
             // A count per polygon from a field (e.g. population × rate).
             let fi = l.dataset.field_index(fname).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{fname}'")))?;
@@ -5405,6 +5400,7 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
     let layer = s.map().layer(id).ok_or("no such layer")?.clone();
     let path = ps(p, "path").ok_or("path is required")?.to_string();
     conversion_format(p)?;
+    optional_text(p, "nameField")?;
     let params = p.clone();
     let (constructions, map) = (s.constructions.clone(), s.map().instance_id());
     let download = s.download_room()?;
@@ -5529,8 +5525,9 @@ fn conversion_format(p: &Value) -> Result<&str, String> {
 /// Serializes a complete dataset and collects its loss notices for delivery after success. For a
 /// `download`, the text is stopped as soon as it passes that room.
 fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) -> Result<(Vec<u8>, rustgis_data::loss::Notes), String> {
-    let name_field =
-        ps(p, "nameField").and_then(|n| ds.field_index(n)).or_else(|| ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name")));
+    let name_field = optional_text(p, "nameField")?
+        .and_then(|n| ds.field_index(n))
+        .or_else(|| ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name")));
     let format = conversion_format(p)?;
     // Every format here is longitude/latitude, whatever system the layer holds its coordinates
     // in: each feature is converted as it is written, with no converted copy of the layer. One

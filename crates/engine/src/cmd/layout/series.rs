@@ -25,7 +25,7 @@ pub(in crate::cmd::layout) fn series(s: &mut Session, p: &Value) -> CmdResult {
     if layer.dataset.features.is_empty() {
         return Err("the index layer has no features".into());
     }
-    let name_field = match ps(p, "nameField") {
+    let name_field = match crate::cmd::optional_text(p, "nameField")? {
         Some(fl) => layer
             .dataset
             .field_index(fl)
