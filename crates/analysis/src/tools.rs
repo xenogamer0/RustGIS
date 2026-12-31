@@ -3712,7 +3712,9 @@ fn clip(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 /// A clip mask feature as [`clip_on`] makes it: its polygons unioned, with its extent, or why it
 /// is left out.
 enum ClipMask {
-    Mask(MultiPolygon<f64>, Extent),
+    /// The third is the polygons as they are, when the union was made and there are points to clip:
+    /// it rounds their edges, and a point on one could come out of the mask.
+    Mask(MultiPolygon<f64>, Extent, Option<MultiPolygon<f64>>),
     NoPolygon,
     NoArea,
 }
@@ -4128,6 +4130,7 @@ fn clip_on_with_budget(
     let largest_mask = largest(clip_ds, &mask_rows);
     // Each mask is checked, and unioned unless it is valid: Cancel is looked at, and progress counted,
     // before each. A thread holds a mask's polygons and their union, or what checking one takes.
+    let clips_points = !matches!(ds.geometry_type, GeometryType::Polygon | GeometryType::Polyline);
     crate::control::begin(mask_rows.len());
     let made = crate::parallel::try_map_shared_on(
         &mask_rows,
@@ -4146,20 +4149,23 @@ fn clip_on_with_budget(
             // A valid mask keeps its edges. Any other is unioned, even one polygon: collapsed rings have no
             // filled area. Keep the original bounds too: rounding an edge must not hide a line the boolean
             // overlay clips to it.
-            let mask = if keeps_its_edges(&m) { m.orient(Direction::Default) } else { union_all(m.0.iter()) };
+            let (mask, own) =
+                if keeps_its_edges(&m) { (m.orient(Direction::Default), None) } else { (union_all(m.0.iter()), clips_points.then_some(m)) };
             let ext = ext.union(&merc_extent(&mask));
-            Ok(if mask.0.is_empty() { ClipMask::NoArea } else { ClipMask::Mask(mask, ext) })
+            Ok(if mask.0.is_empty() { ClipMask::NoArea } else { ClipMask::Mask(mask, ext, own) })
         },
     )?;
     let mut masks = Vec::new();
+    let mut own_polygons = Vec::new();
     // Mask features that clip nothing, left out and counted: no polygon, or one with no area.
     let mut left = LeftOut::default();
     let mut mask_sources = Vec::new();
     let can_supply = clip_ds.crs_block.as_ref().is_some_and(|block| !block.is_unknown()) && crate::source_values::has_values(clip_ds);
     for (m, row) in made.into_iter().zip(mask_rows) {
         match m {
-            ClipMask::Mask(mask, ext) => {
+            ClipMask::Mask(mask, ext, own) => {
                 masks.push((mask, ext));
+                own_polygons.push(own);
                 if can_supply {
                     mask_sources.push(row);
                 }
@@ -4217,6 +4223,8 @@ fn clip_on_with_budget(
     let mask_bytes: Vec<usize> = masks.iter().map(|(m, _)| kept_union_bytes(&[], m)).collect();
     // The masks as the union cache names them.
     let mask_polys: Vec<&MultiPolygon<f64>> = masks.iter().map(|(m, _)| m).collect();
+    // The masks as points are tested against them: with their own edges, as Erase tests them.
+    let point_masks: Vec<&MultiPolygon<f64>> = masks.iter().zip(&own_polygons).map(|((m, _), own)| own.as_ref().unwrap_or(m)).collect();
     let union_bytes = |near: &[usize]| match near {
         [] | [_] => 0,
         _ => near.iter().filter_map(|&i| mask_bytes.get(i)).fold(0usize, |a, &b| a.saturating_add(b)),
@@ -4386,15 +4394,17 @@ fn clip_on_with_budget(
                     }
                     crossing = Cow::Owned(edge);
                 }
-                if near.len() > 1 && matches!(&*g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
-                    let each = near.iter().filter_map(|&i| mask_polys.get(i).copied());
+                let points = matches!(&*g, Geometry::Point(_) | Geometry::MultiPoint(_));
+                if near.len() > 1 && points {
+                    let each = near.iter().filter_map(|&i| point_masks.get(i).copied());
                     let many = matches!(&*g, Geometry::MultiPoint(_));
                     let kept = points_part(&g, EachMask::Listed(each), || cache.union_of(&near, &mask_polys), many, true)?;
                     return Ok(kept.map(|g| (g, false, false, None)));
                 }
                 let part = if let [i] = crossing.as_ref() {
                     cache.big = None;
-                    masks.get(*i).and_then(|(m, _)| clip_part(&shape, &g, m))
+                    let mask = if points { point_masks.get(*i) } else { mask_polys.get(*i) };
+                    mask.and_then(|m| clip_part(&shape, &g, m))
                 } else {
                     clip_part(&shape, &g, &cache.union_of(&crossing, &mask_polys))
                 };
@@ -25938,6 +25948,48 @@ mod tests {
         let got = ["clip", "split"].map(|tool| [count(tool, "pts"), count(tool, "multi")]);
         assert_eq!(got, [[51; 2]; 2], "points kept by Clip and by Split");
         assert_eq!(count("erase", "multi"), 0, "points left by Erase of one multipoint");
+    }
+
+    /// A polygon of too many vertices to keep its edges in the overlay, or with a ring that crosses
+    /// itself, still holds the points on its own vertices: Clip and Erase share them out (#6402).
+    #[test]
+    fn a_point_on_the_edge_of_a_detailed_polygon_is_inside_it() {
+        let circle = |x: f64, n: u32| -> Vec<Coord> {
+            let at = |i: u32| (f64::from(i % n) / f64::from(n) * std::f64::consts::TAU).sin_cos();
+            (0..=n).map(at).map(|(s, c)| Coord::new(x + 7.3 * c, 41.7 + 5.1 * s)).collect()
+        };
+        let detailed = circle(12.3, 2 * u32::try_from(KEEP_WHOLE_COORDS).unwrap());
+        let mut crossed = circle(12.3, 400);
+        crossed.swap(7, 8);
+        for (ring, what) in [(detailed, "detailed"), (crossed, "crossed")] {
+            let mut points: Vec<Coord> = ring.iter().copied().step_by(ring.len() / 400).skip(1).collect();
+            // One inside and one outside, apart from the edge.
+            points.extend([Coord::new(12.3, 41.7), Coord::new(19.4, 46.6)]);
+            let n = points.len();
+            let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+            for c in &points {
+                pts.push(Some(Geometry::Point(*c)), vec![]);
+            }
+            let mut multi = Dataset::new("multi", GeometryType::Point, vec![]);
+            multi.push(Some(Geometry::MultiPoint(points)), vec![]);
+            let mut one = Dataset::new("one", GeometryType::Polygon, vec![]);
+            one.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            // The same with a second polygon that overlaps it: the points meet both.
+            let mut two = one.clone();
+            two.name = "two".into();
+            two.push(Some(Geometry::Polygon(vec![vec![circle(13.0, 60)]])), vec![]);
+            let m = Map([pts, multi, one, two].into_iter().map(|d| (d.name.clone(), d)).collect());
+            let count = |tool: &str, input: &str, mask: &str| {
+                let out = layer(crate::run(tool, &m, &serde_json::json!({"input": input, tool: mask})).unwrap());
+                out.features.rows().filter_map(|f| f.geometry().map(|g| g.coord_count())).sum::<usize>()
+            };
+            for mask in ["one", "two"] {
+                for input in ["pts", "multi"] {
+                    let got = ["clip", "erase"].map(|tool| count(tool, input, mask));
+                    assert_eq!(got, [n - 1, 1], "{what}: {input} kept by Clip and by Erase with {mask}");
+                }
+            }
+        }
     }
 
     /// Looking points up among many polygons keeps those testing every polygon keeps: in several
