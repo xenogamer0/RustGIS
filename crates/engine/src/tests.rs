@@ -45553,6 +45553,57 @@ fn export_raster_band_all_says_nodata_written_as_nan_and_holds_to_memory() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A plain GeoTIFF is encoded in memory: Export Raster's, with or without a pixel type, and the
+/// mosaic's are refused past what the memory plans for one, with the way out, and nothing is
+/// written (#6202). A cloud-optimised file, written in pieces, still is.
+#[test]
+fn a_plain_export_or_mosaic_past_the_memory_is_refused_with_a_way_out() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, read_path};
+    let dir = std::env::temp_dir().join(format!("rustgis-plain-export-memory-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Project::default());
+    for (name, x, bands, color) in
+        [("Colour", 10.0, 3, ColorHint::Rgb { alpha: false }), ("West", 10.0, 2, ColorHint::Gray), ("East", 11.0, 2, ColorHint::Gray)]
+    {
+        let gt = GeoTransform { origin_x: x, origin_y: 46.0, pixel_width: 0.25, pixel_height: -0.25 };
+        let bands = (0..bands).map(|b| (0..16).map(|i| (i * 7 + b) as f32).collect()).collect();
+        let r = Raster::new(name, 4, 4, bands, gt, Crs::LonLat, None, color, "UInt8").unwrap();
+        let bytes = rustgis_data::raster::geotiff::write_all(&r).unwrap();
+        crate::cmd::raster::add_raster(&mut s, name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    }
+    let at = |name: &str| dir.join(name).display().to_string();
+    let asked = |name: &str| {
+        [
+            ("share.exportRaster", json!({"layer": "Colour", "path": at(name)}), "set cog to true"),
+            ("share.exportRaster", json!({"layer": "Colour", "path": at(name), "dataType": "Float32"}), "set cog to true"),
+            ("raster.mosaic", json!({"inputs": ["West", "East"], "name": "Both", "path": at(name)}), "Leave path out"),
+        ]
+    };
+    let layers = s.map().layers.len();
+    crate::cmd::raster::PLAIN_ROOM.with(|room| room.set(Some(1)));
+    let refused: Vec<_> = asked("large.tif").into_iter().map(|(id, p, way_out)| (s.run(id, &p), p, way_out)).collect();
+    let cog = s.run("share.exportRaster", &json!({"layer": "Colour", "path": at("cog.tif"), "cog": true}));
+    crate::cmd::raster::PLAIN_ROOM.with(|room| room.set(None));
+    for (answer, p, way_out) in refused {
+        let why = answer.expect_err(&p.to_string());
+        assert!(why.starts_with("[error.memory-budget-exceeded]"), "{p}: {why}");
+        assert!(why.contains(&at("large.tif")) && why.contains("memory") && why.contains(way_out), "{p}: {why}");
+    }
+    assert!(!dir.join("large.tif").exists());
+    assert_eq!(s.map().layers.len(), layers, "no mosaic layer is added");
+    cog.unwrap();
+    assert_eq!(read_path(&dir.join("cog.tif")).unwrap().bands.len(), 3);
+    // Within the memory each is written.
+    for (i, (id, p, _)) in asked("whole.tif").into_iter().enumerate() {
+        std::fs::remove_file(dir.join("whole.tif")).ok();
+        s.run(id, &p).unwrap();
+        let file = read_path(&dir.join("whole.tif")).unwrap();
+        assert_eq!((file.width, file.bands.len()), if i == 2 { (8, 1) } else { (4, 3) }, "{p}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `"band": "all"` where files are downloaded (the browser): `share.exportRaster` and
 /// `geotiff_bytes` both write every band within the room a download has (#4064), and the note says
 /// so; with too little room both are refused as such, lossy or clean.

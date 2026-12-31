@@ -4994,7 +4994,8 @@ fn export_pixels(
                 raster::cogwrite::write_file_as(r, bi, opts, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?;
             (Some(info), summary)
         } else {
-            let (bytes, summary) = raster::geotiff::write_as(r, bi, opts).map_err(|e| super::exports::data_error(&e, path))?;
+            let (bytes, summary) =
+                plain_within(path, plain_room(), || ASK_COG, |limit| raster::geotiff::write_as_within(r, bi, opts, limit))?;
             rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
             (None, summary)
         };
@@ -5025,20 +5026,38 @@ pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Ve
 /// Encode the warp under the plain file's memory limit. The writer reports its sample type when
 /// extra bands needed the all-band layout (including grey with alpha).
 pub(crate) fn plain_bytes(r: &Raster, path: &str, most: usize) -> Result<(Vec<u8>, Option<raster::PixelType>), String> {
+    let advice = || {
+        if raster::cogwrite::bands_written(r, 0).is_ok_and(|bands| bands.len() == r.band_count()) {
+            "For a cloud-optimised file written in pieces, leave cog out. You can also write a smaller raster."
+        } else {
+            "Use a larger cellSize or write a smaller raster."
+        }
+    };
+    plain_within(path, most, advice, |limit| raster::geotiff::write_all_within_report(r, limit))
+}
+
+/// The way out of a plain file too large for the memory where the command can write a
+/// cloud-optimised one instead.
+const ASK_COG: &str = "For a cloud-optimised file, written in pieces, set cog to true. You can also write a smaller raster.";
+
+/// What `encode` gives of a plain GeoTIFF for `path`, held to `most` bytes: refused past them, with
+/// `advice` as the way out, not left to run the computer out of memory.
+fn plain_within<T>(
+    path: &str,
+    most: usize,
+    advice: impl FnOnce() -> &'static str,
+    encode: impl FnOnce(&Limit) -> rustgis_data::Result<T>,
+) -> Result<T, String> {
     let limit = Limit::new(most);
-    raster::geotiff::write_all_within_report(r, &limit).map_err(|why| {
+    encode(&limit).map_err(|why| {
         if limit.passed() {
-            let advice = if raster::cogwrite::bands_written(r, 0).is_ok_and(|bands| bands.len() == r.band_count()) {
-                "For a cloud-optimised file written in pieces, leave cog out. You can also write a smaller raster."
-            } else {
-                "Use a larger cellSize or write a smaller raster."
-            };
+            let advice = advice();
             rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
                 "{path}: a plain GeoTIFF would take more than the {} MiB there is memory for. {advice}",
                 super::exports::mib(most)
             ))
         } else {
-            why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
+            super::exports::data_error(&why, path)
         }
     })
 }
@@ -5105,7 +5124,7 @@ pub(super) fn write_geotiff_with_guidance(
         // Tiles go to the file as they are made: the whole file is never held in memory.
         Some(raster::cogwrite::write_file(r, bi, Path::new(path)).map_err(|e| super::exports::data_error(&e, path))?)
     } else {
-        let bytes = raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?;
+        let bytes = plain_within(path, plain_room(), || ASK_COG, |limit| raster::geotiff::write_within(r, bi, limit))?;
         rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
         None
     };
@@ -5150,8 +5169,8 @@ pub(super) fn write_cog_staged(
 
 /// [`write_geotiff_with_guidance`]'s plain GeoTIFF (every band of `r` when `every`), written beside `path` and put in its place when
 /// the returned file is committed, as [`write_cog_staged`]'s is. It is encoded in memory first, as
-/// `share.exportRaster`'s plain one is, unless `encoded` is that file already; Cancel is looked at as
-/// it is encoded and every megabyte written.
+/// `share.exportRaster`'s plain one is, and held to [`plain_room`], unless `encoded` is that file
+/// already; Cancel is looked at as it is encoded and every megabyte written.
 pub(crate) fn write_plain_staged(
     r: &Raster,
     bi: usize,
@@ -5161,10 +5180,12 @@ pub(crate) fn write_plain_staged(
     encoded: Option<&[u8]>,
 ) -> Result<(super::exports::Wrote, rustgis_data::io::StagedWrite), String> {
     use std::io::Write;
+    // The mosaic, which gives no bytes, writes no cloud-optimised file itself.
+    let advice = || "Leave path out and export the new layer with share.exportRaster and cog, or write a smaller raster.";
     let bytes: std::borrow::Cow<'_, [u8]> = match encoded {
         Some(bytes) => bytes.into(),
-        None if every => raster::geotiff::write_all(r).map_err(|e| super::exports::data_error(&e, path))?.into(),
-        None => raster::geotiff::write(r, bi).map_err(|e| super::exports::data_error(&e, path))?.into(),
+        None if every => plain_within(path, plain_room(), advice, |limit| raster::geotiff::write_all_within(r, limit))?.into(),
+        None => plain_within(path, plain_room(), advice, |limit| raster::geotiff::write_within(r, bi, limit))?.into(),
     };
     let look = || rustgis_data::progress::check().map_err(std::io::Error::other);
     let (staged, ()) = rustgis_data::io::stage_streamed(Path::new(path), |w| {
