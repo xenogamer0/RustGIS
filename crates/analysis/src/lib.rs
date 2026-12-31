@@ -474,6 +474,7 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "selectByAttributes",
     "exportFeatures",
     "setValuesToNull",
+    "compareLayers",
     "polygonToLine",
     "splitLineAtVertices",
     "featureEnvelopeToPolygon",

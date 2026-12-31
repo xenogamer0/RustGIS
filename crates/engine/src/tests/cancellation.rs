@@ -1027,6 +1027,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("a5Grid", json!({"system": "H3", "resolution": 3, "area": "Input Layer", "input": "Countries"})),
         ("joinField", json!({"target": "Cities", "joinTable": "ranks", "targetField": "name", "joinField": "name"})),
         ("setValuesToNull", json!({"input": "Cities", "values": "1"})),
+        ("compareLayers", json!({"input": "Countries", "base": "Countries", "key": "name"})),
         ("merge", json!({"inputs": ["Countries", "Squares"], "attributes": true})),
         ("polygonToLine", json!({"input": "Countries"})),
         ("featureEnvelopeToPolygon", json!({"input": "Countries"})),

@@ -4,6 +4,7 @@ mod bend_lines;
 mod check_dem;
 pub use check_dem::PLAUSIBLE_ELEVATION;
 mod check_geometry;
+mod compare_layers;
 mod compare_repairs;
 pub(crate) use check_geometry::details as check_geometry_details;
 mod contour;
@@ -718,6 +719,50 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: crate::merge::run,
+    },
+    ToolSpec {
+        id: "compareLayers",
+        name: "Compare Layers",
+        toolbox: "Data Management › General",
+        summary: "Writes the records added, removed or changed between two versions of a layer or table, paired by the fields that identify them. change says which each is, and changed_fields the fields that differ, geometry for the shape.",
+        params: &[
+            P { name: "input", label: "New Version", kind: K::Layer, required: true, default: "", help: "" },
+            P { name: "base", label: "Old Version", kind: K::Layer, required: true, default: "", help: "" },
+            P {
+                name: "key",
+                label: "Key Fields",
+                kind: K::Fields { input: "input" },
+                required: true,
+                default: "",
+                help: "One or more fields, in both versions, that identify a record. A key on more than one record of a version is refused.",
+            },
+            P {
+                name: "fields",
+                label: "Fields",
+                kind: K::Fields { input: "input" },
+                required: false,
+                default: "",
+                help: "Fields to compare; every field in both versions when empty.",
+            },
+            P {
+                name: "tolerance",
+                label: "Tolerance (m)",
+                kind: K::Number,
+                required: false,
+                default: "0",
+                help: "How far apart, in metres, vertices can be and still count as the same.",
+            },
+            P {
+                name: "keepUnchanged",
+                label: "Keep Unchanged",
+                kind: K::Bool,
+                required: false,
+                default: "false",
+                help: "Write the records that didn't change too.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: compare_layers::run,
     },
     ToolSpec {
         id: "setValuesToNull",
@@ -16278,6 +16323,7 @@ mod tests {
                 "merge" => json!({"inputs":["polys","mask"]}),
                 "spatialJoin" => json!({"target":"points","join":"polys"}),
                 "joinField" => json!({"target":"points","targetField":"v","joinTable":"polys"}),
+                "compareLayers" => json!({"input":"polys","base":"polys","key":"v","keepUnchanged":true}),
                 "countPoints" => json!({"points":"points","polygons":"polys"}),
                 "zonalStats" => json!({"raster":"dem","polygons":"polys"}),
                 "flowpathCharacteristics" => json!({"flowpath":"lines","input":"dem"}),

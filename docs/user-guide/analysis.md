@@ -364,7 +364,7 @@ Geometry Attributes updates the input layer. Each run is listed under **Analyze 
 **Which coordinate system a tool works in.** Most tools work in longitude/latitude, with geodesic
 distances and areas, whatever system their layers are in. Some work in their first input's own
 coordinate system when it is a projected one, such as a UTM zone or a national grid: Summary
-Statistics, Pivot Table, Join Field, Select Layer By Attribute, Export Features, Merge, Polygon To
+Statistics, Pivot Table, Join Field, Select Layer By Attribute, Export Features, Merge, Compare Layers, Polygon To
 Line, Split Line At Vertices, Feature Envelope To Polygon, Unsplit Line, Feature Vertices To
 Points, Check Geometry, Repair Geometry and Compare Repairs; the overlays Clip, Erase, Intersect, Identity, Union,
 Symmetrical Difference, Update, Split and Dissolve; Minimum Bounding Geometry (convex hull),
@@ -631,6 +631,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Minimum Bounding Geometry | `convexHull` | Data Management › Features |
 | Feature To Point | `featureToPoint` | Data Management › Features |
 | Merge | `merge` | Data Management › General |
+| Compare Layers | `compareLayers` | Data Management › General |
 | Set Values To Null | `setValuesToNull` | Data Management › General |
 | Feature Vertices To Points | `featureVerticesToPoints` | Data Management › Features |
 | Points Along Lines | `pointsAlongLines` | Data Management › Features |
@@ -671,7 +672,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 **Heights and measures.** What a tool does with the Z and M values of the features it reads
 (`gp.tools` gives it as `heights`):
 
-- *Keeps them*: Export Features, Set Values To Null, Join Field, Calculate Geometry Attributes,
+- *Keeps them*: Export Features, Set Values To Null, Compare Layers, Join Field, Calculate Geometry Attributes,
   Near, Spatial Join (the target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot
   Analysis, Polygon To Line, Split Line At Vertices, Feature Vertices To Points, Simplify and
   Merge. Simplify keeps those of the vertices it keeps, and chooses them by x and y alone,
@@ -1416,6 +1417,36 @@ into a `target` table or layer based on matching key values:
 
 ```text
 gp.run={"tool":"joinField","params":{"target":"parcels","targetField":"owner_id","joinTable":"owners","fields":["name","phone"],"duplicates":"First"}}
+```
+
+**Compare Layers** (`compareLayers`) writes what changed between two versions of a layer or
+standalone table, such as a register published again each month. `input` is the new version, `base`
+the old one, and `key` the field or fields, in both, that identify a record. The result has the new
+version's fields, plus:
+
+- `change`: `added`, `removed`, `changed` or `unchanged`. Unchanged records are written only with
+  `keepUnchanged`. A removed record has the old version's values and geometry.
+- `changed_fields`: the fields that differ, separated by commas, with `geometry` for the shape.
+
+The message gives the count of each. `fields` names the fields to compare; without it, every field
+in both versions is. How records are compared:
+
+- A key on more than one record of a version is refused, naming the first few. A record with no
+  value in a key field is left out and counted.
+- Two empty values are equal. A number and its text differ, and the message says that the field's
+  type changed. A field in only one version is named, and isn't a change to every record.
+- A shape is the same whatever the order of its parts and holes, and wherever a ring starts and
+  whichever way it runs. A line has a direction, so one drawn backwards is changed. Heights and
+  measures are compared where both versions have them.
+- `tolerance` is how far apart, in metres, vertices can be and still count as the same; 0, the
+  default, is only the same coordinates. When the two are in different coordinate systems, `base`
+  is converted, which moves vertices slightly, and the message advises a tolerance.
+
+With a selection, a **Definition Query** or a processing extent, only the records it keeps are
+compared, and the message says how many: clear it to compare whole versions.
+
+```text
+gp.run={"tool":"compareLayers","params":{"input":"parcels_2027","base":"parcels_2026","key":"parcel_id","tolerance":0.1}}
 ```
 
 **Set Values To Null** (`setValuesToNull`) copies a layer or standalone table with the numbers that
