@@ -1932,7 +1932,12 @@ Select the main map frame, then **Publish › Map Frames › Map Series** and ch
 If a layer read in place holds only part of the index, use **Load All Features** in the Layers pane
 before setting up or using its series. An existing series keeps its settings when the project opens.
 
-Use `layout.series` to set a page-name field and margin; for example, on the active layout:
+While a series is on, the menu also shows its **Page name** (the index layer's field that names the
+pages) and its **Margin**, a percentage of the feature's extent. Changing one keeps the other and
+the page shown. Picking another index layer keeps the margin, takes that layer's label field and
+starts at its first page.
+
+`layout.series` sets the same from a script; for example, on the active layout:
 
 ```text
 layout.series={"layer":"Tracts","nameField":"GEOID","margin":0.1}

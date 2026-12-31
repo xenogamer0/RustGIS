@@ -3932,24 +3932,8 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                     }
                 }
             });
-            let names: Vec<String> = frame
-                .and_then(|f| match layout.element(f).map(|e| &e.kind) {
-                    Some(ElementKind::MapFrame { map, .. }) => app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)),
-                    _ => None,
-                })
-                .map(|m| m.layers.iter().filter(|l| !l.is_raster() && !l.graphics).map(|l| l.name.clone()).collect())
-                .unwrap_or_default();
-            small_menu(ui, app, "bookmark", "Map Series", "One page per feature of an index layer.", |ui, app| {
-                for n in &names {
-                    if choice_row(ui, layout.series.as_ref().is_some_and(|s| s.layer == *n), crate::i18n::shaped(n)).clicked() {
-                        let _ = app.run("layout.series", json!({"layout": li, "layer": n, "frame": frame}));
-                        ui.close();
-                    }
-                }
-                if layout.series.is_some() && ui.button(tl!("Turn Off")).clicked() {
-                    let _ = app.run("layout.series", json!({"layout": li, "off": true}));
-                    ui.close();
-                }
+            small_form_menu(ui, app, "bookmark", "Map Series", "One page per feature of an index layer.", |ui, app| {
+                map_series_menu(ui, app, li, &layout, frame);
             });
         });
         if layout.series.is_some() {
@@ -4145,6 +4129,91 @@ fn export_layout_button(ui: &mut Ui, app: &mut RustGisApp, label: &str, desc: &s
             menu_item(ui, app, "", if downloads { download } else { save }, "ui.exportLayout", params);
         }
     });
+}
+
+/// The Map Series menu of layout `li`: the index layer for map frame `frame`, and, while a series
+/// is on, its page-name field and margin.
+fn map_series_menu(ui: &mut Ui, app: &mut RustGisApp, li: usize, layout: &rustgis_engine::map::layout::Layout, frame: Option<u32>) {
+    use rustgis_engine::map::layout::ElementKind;
+    let layers_of = |app: &RustGisApp, frame: Option<u32>| -> Vec<(String, Vec<String>)> {
+        frame
+            .and_then(|f| match layout.element(f).map(|e| &e.kind) {
+                Some(ElementKind::MapFrame { map, .. }) => app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)),
+                _ => None,
+            })
+            .map(|m| {
+                let layers = m.layers.iter().filter(|l| !l.is_raster() && !l.graphics);
+                layers.map(|l| (l.name.clone(), l.dataset.fields.iter().map(|f| f.name.clone()).collect())).collect()
+            })
+            .unwrap_or_default()
+    };
+    let series = layout.series.as_ref();
+    let fields = series
+        .and_then(|s| layers_of(app, Some(s.frame)).into_iter().find(|(n, _)| *n == s.layer))
+        .map(|(_, fields)| fields)
+        .unwrap_or_default();
+    // The field naming the pages, if the layer has it: without it they are named by row number.
+    let name_field = series.and_then(|s| fields.iter().find(|f| f.eq_ignore_ascii_case(&s.name_field))).map(String::as_str);
+    for (n, _) in layers_of(app, frame) {
+        let current = series.filter(|s| s.layer == n);
+        if choice_row(ui, current.is_some(), crate::i18n::shaped(&n)).clicked() {
+            match current {
+                // Already the index of this frame: picking it again changes nothing.
+                Some(s) if Some(s.frame) == frame => {}
+                // On another frame: the same series there.
+                Some(s) => set_series(app, li, frame, &n, name_field, Some(s.margin), s.page),
+                // Another layer may not have the field: its label field names the pages.
+                None => set_series(app, li, frame, &n, None, series.map(|s| s.margin), 0),
+            }
+            ui.close();
+        }
+    }
+    let Some(s) = series else { return };
+    ui.separator();
+    // A submenu, not a dropdown: opening a dropdown's list would close this menu (#4529).
+    let shown = name_field.map_or_else(|| tl!("Row number").to_string(), |f| crate::i18n::shaped(f).to_string());
+    let label = crate::i18n::fmt("Page name: {field}", &[("field", &shown)]);
+    filter_submenu(ui, &label, FilterOf::Fields, fields.len(), |ui, list| {
+        for f in fields.iter().filter(|f| list.keeps(f)) {
+            let current = name_field == Some(f.as_str());
+            if ui.radio(current, crate::i18n::shaped(f)).clicked() && !current {
+                set_series(app, li, Some(s.frame), &s.layer, Some(f), Some(s.margin), s.page);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label(tl!("Margin"));
+        let shown = s.margin * 100.0;
+        let mut percent = shown;
+        let drag = Dragged::lend(ui, egui::Id::unique(("mapSeriesMargin", li)), &mut percent);
+        let resp = ui
+            .add(egui::DragValue::new(&mut percent).range(0.0..=500.0).speed(0.5).max_decimals(1).suffix(" %").update_while_editing(false))
+            .on_hover_text(tl!("Added on each side of the feature, as a part of its extent: 0 fits it to the frame."))
+            .labelled_by(label.id);
+        if drag.settled(ui, &resp, &mut percent) && percent != shown {
+            set_series(app, li, Some(s.frame), &s.layer, name_field, Some(percent / 100.0), s.page);
+        }
+    });
+    if ui.button(tl!("Turn Off")).clicked() {
+        let _ = app.run("layout.series", json!({"layout": li, "off": true}));
+        ui.close();
+    }
+}
+
+/// Sets a layout's map series and shows `page` of it, as `layout.series` starts at the first.
+fn set_series(
+    app: &mut RustGisApp,
+    li: usize,
+    frame: Option<u32>,
+    layer: &str,
+    name_field: Option<&str>,
+    margin: Option<f64>,
+    page: usize,
+) {
+    let params = json!({"layout": li, "layer": layer, "frame": frame, "nameField": name_field, "margin": margin});
+    if app.run("layout.series", params).is_ok() && page > 0 {
+        let _ = app.run("layout.seriesPage", json!({"layout": li, "page": page}));
+    }
 }
 
 /// The enabled plugins with a group on the Plugins tab: those with commands or tools and no tab of
@@ -7462,6 +7531,68 @@ mod tests {
         }
         let pixels = image::open(&path).unwrap().width() as f64;
         assert!((pixels - width / 25.4 * 96.0).abs() <= 1.0, "{pixels} px at 96 dpi");
+    }
+
+    /// The Map Series menu shows the page-name field and margin in use, changes one without the
+    /// other, and picking the ticked layer again keeps both and the page (#6391).
+    #[test]
+    fn the_map_series_menu_keeps_and_changes_the_series_settings() {
+        use egui::accesskit::Role;
+
+        let mut app = cities();
+        app.run("layout.new", json!({"name": "Atlas", "template": "map"})).unwrap();
+        app.run("layout.series", json!({"layer": "Countries", "nameField": "name", "margin": 0.25})).unwrap();
+        app.run("layout.seriesPage", json!({"page": 2})).unwrap();
+        let series = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.project.layouts[0].series.clone().unwrap();
+        let mut h = tab_harness(app, layout_groups);
+        let before = series(&h);
+        let open = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_role_and_label(Role::Button, "Map Series").click();
+            h.run();
+        };
+
+        open(&mut h);
+        h.get_by_label("Countries").click();
+        h.run();
+        assert_eq!(series(&h), before, "the ticked layer picked again");
+
+        // The field, keeping the margin and the page.
+        let other = {
+            let map = h.state().session.map();
+            let layer = map.layers.iter().find(|l| l.name == "Countries").unwrap();
+            layer.dataset.fields.iter().map(|f| f.name.clone()).find(|f| f != "name").unwrap()
+        };
+        open(&mut h);
+        h.get_by_role_and_label(Role::Button, "Page name: name").click();
+        h.run();
+        h.get_by_label(&other).click();
+        h.run();
+        let now = series(&h);
+        assert_eq!((now.name_field.as_str(), now.margin, now.page), (other.as_str(), 0.25, 2));
+
+        // The margin, keeping the field and the page.
+        if h.query_by_role_and_label(Role::SpinButton, "Margin").is_none() {
+            open(&mut h);
+        }
+        let margin = h.get_by_role_and_label(Role::SpinButton, "Margin");
+        margin.focus();
+        h.run();
+        h.get_by_role_and_label(Role::SpinButton, "Margin").type_text("0");
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let now = series(&h);
+        assert_eq!((now.name_field.as_str(), now.margin, now.page), (other.as_str(), 0.0, 2));
+
+        // Another layer keeps the margin and takes its own label field.
+        if h.query_by_label("Cities").is_none() {
+            open(&mut h);
+        }
+        h.get_by_label("Cities").click();
+        h.run();
+        let label = h.state().session.map().layers.iter().find(|l| l.name == "Cities").unwrap().labels.default.field.clone();
+        let now = series(&h);
+        assert_eq!((now.layer.as_str(), now.name_field, now.margin, now.page), ("Cities", label, 0.0, 0));
     }
 
     /// A plugin command's sign-in line says which sign-in, and where to give it when it's missing
