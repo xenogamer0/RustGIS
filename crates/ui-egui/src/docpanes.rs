@@ -49,8 +49,12 @@ pub struct DocState {
     /// Keys the image hashes per run, so a notebook can't make two images collide on purpose.
     pub image_hasher: std::collections::hash_map::RandomState,
     pub message: Option<(String, bool)>,
-    /// The page whose fields are being edited, and their text and duration.
-    pub editing: Option<(usize, usize)>,
+    /// The page whose fields are being edited (the project, the presentation, the page and how many
+    /// there are), and their text and duration.
+    editing: Option<(u64, u64, usize, usize)>,
+    /// The page's title, text and notes that the boxes were last filled from: a box is filled again
+    /// only when its own changes or is accepted, so that one refused stays to be corrected.
+    filled_from: [Option<String>; 3],
     pub title: String,
     pub body: String,
     pub notes: String,
@@ -158,6 +162,7 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         };
         (p.title.clone(), p.notes.clone(), p.seconds, body)
     });
+    let instance = app.session.project.presentations.get(i).map_or(0, |p| p.instance_id());
     if let Some((title, notes, seconds, body_now)) = current {
         let page = PageText { title, notes, seconds };
         let k = app.docs.page;
@@ -165,19 +170,28 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // The text being typed lives in the pane's state (rebuilt each frame it would lose
         // keystrokes): it follows the page while a field isn't focused and is saved when it loses
         // focus.
-        if app.docs.editing != Some((i, k)) {
-            app.docs.editing = Some((i, k));
+        let editing = Some((app.session.opened, instance, k, n));
+        if app.docs.editing != editing {
+            app.docs.editing = editing;
             (app.docs.title, app.docs.notes, app.docs.seconds) = (page.title.clone(), page.notes.clone(), page.seconds);
             app.docs.body = body_now.clone().unwrap_or_default();
+            app.docs.filled_from = [Some(page.title.clone()), body_now.clone(), Some(page.notes.clone())];
         }
-        // One text field: saved under `key` when it loses focus, refreshed from `now` otherwise.
-        let field = |app: &mut RustGisApp, resp: egui::Response, key: &str, value: String, now: &str| -> Option<String> {
+        // One text field: saved under `key` when it loses focus, refreshed from `now` when that changes.
+        let field = |app: &mut RustGisApp, resp: egui::Response, (at, key): (usize, &str), value: String, now: &str| -> Option<String> {
+            let from = |app: &mut RustGisApp, text: Option<String>| {
+                if let Some(slot) = app.docs.filled_from.get_mut(at) {
+                    *slot = text;
+                }
+            };
             if resp.lost_focus() {
-                if value != now {
-                    run(app, "presentation.updatePage", json!({"presentation": i, "page": k, key: value}));
+                if value != now && run(app, "presentation.updatePage", json!({"presentation": i, "page": k, key: value})).is_some() {
+                    // Shown as kept, though that may be the text it had.
+                    from(app, None);
                 }
                 None
-            } else if !resp.has_focus() {
+            } else if !resp.has_focus() && app.docs.filled_from.get(at).and_then(|f| f.as_deref()) != Some(now) {
+                from(app, Some(now.to_string()));
                 Some(now.to_string())
             } else {
                 None
@@ -188,14 +202,14 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let resp =
                 ui.add(egui::TextEdit::singleline(&mut app.docs.title).desired_width(ui.available_width())).labelled_by(input_label.id);
             let v = app.docs.title.clone();
-            if let Some(fresh) = field(app, resp, "title", v, &page.title) {
+            if let Some(fresh) = field(app, resp, (0, "title"), v, &page.title) {
                 app.docs.title = fresh;
             }
         });
         if let Some(text) = &body_now {
             let resp = ui.add(egui::TextEdit::multiline(&mut app.docs.body).desired_rows(3).desired_width(ui.available_width()));
             let v = app.docs.body.clone();
-            if let Some(fresh) = field(app, resp, "text", v, text) {
+            if let Some(fresh) = field(app, resp, (1, "text"), v, text) {
                 app.docs.body = fresh;
             }
         }
@@ -206,7 +220,7 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .desired_width(ui.available_width()),
         );
         let v = app.docs.notes.clone();
-        if let Some(fresh) = field(app, resp, "notes", v, &page.notes) {
+        if let Some(fresh) = field(app, resp, (2, "notes"), v, &page.notes) {
             app.docs.notes = fresh;
         }
         ui.horizontal_wrapped(|ui| {
@@ -828,6 +842,76 @@ mod tests {
                 let end = button.rect().right();
                 assert!(end <= right + 0.5, "{label} ends at {end}, past the fields' {right}");
             }
+        }
+    }
+
+    /// A title, text or notes that the page refuses as too long stays in its box to be corrected
+    /// (#6402); the box follows the page again once that text changes some other way, and another
+    /// page or project shows its own.
+    #[test]
+    fn a_page_text_refused_stays_in_its_box() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        fn boxes(app: &RustGisApp) -> [&String; 3] {
+            [&app.docs.title, &app.docs.body, &app.docs.notes]
+        }
+        let mut app = RustGisApp::with_sample();
+        app.run("presentation.new", Value::Null).unwrap();
+        app.run("presentation.blankPage", json!({"title": "One", "text": "Body"})).unwrap();
+        app.run("presentation.blankPage", json!({"title": "Two", "text": "Other"})).unwrap();
+        let first = app.session.project.presentations[0].pages.len() - 2;
+        app.docs.page = first;
+        // The page's text field has no name for screen readers yet, which the check would fail.
+        let builder = egui_kittest::Harness::builder().with_accessibility_check(false).allow_missing_glyphs();
+        let mut h = builder.with_size(vec2(520.0, 900.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let t = Tokens::get(ui.ctx());
+                presentation(app, ui, &t);
+            },
+            app,
+        );
+        h.run_steps(4);
+        // The title, the text and the notes, from the top down.
+        for (at, key) in ["title", "text", "notes"].into_iter().enumerate() {
+            let place = |h: &egui_kittest::Harness<RustGisApp>| {
+                let one = h.get_by_role_and_label(Role::TextInput, "Title").rect().center();
+                let many: Vec<_> = h.get_all_by_role(Role::MultilineTextInput).map(|n| n.rect().center()).collect();
+                [one, many[0], many[1]]
+            };
+            let click = |h: &mut egui_kittest::Harness<RustGisApp>, at: usize| {
+                let pos = place(h)[at];
+                h.hover_at(pos);
+                h.drag_at(pos);
+                h.drop_at(pos);
+                h.run_steps(3);
+            };
+            let saved = boxes(h.state())[at].clone();
+            click(&mut h, at);
+            h.event(egui::Event::Text("x".repeat(20_001)));
+            h.run_steps(3);
+            let typed = boxes(h.state())[at].clone();
+            assert!(typed.len() > 20_000, "{key} typed");
+            click(&mut h, (at + 1) % 3);
+            h.run_steps(3);
+            assert!(h.state().docs.message.as_ref().is_some_and(|(_, error)| *error), "{key} refused, and said");
+            assert_eq!(*boxes(h.state())[at], typed, "{key} stays in its box");
+            // Another page shows its own, and so does this one when it is shown again.
+            h.state_mut().docs.page = first + 1;
+            h.run_steps(3);
+            assert_ne!(*boxes(h.state())[at], typed, "{key} of the other page");
+            h.state_mut().docs.page = first;
+            h.run_steps(3);
+            assert_eq!(*boxes(h.state())[at], saved, "{key} of the first page again");
+            // Refused once more, then changed by a command.
+            let docs = &mut h.state_mut().docs;
+            for (k, shown) in [&mut docs.title, &mut docs.body, &mut docs.notes].into_iter().enumerate() {
+                if k == at {
+                    shown.clone_from(&typed);
+                }
+            }
+            h.state_mut().run("presentation.updatePage", json!({"page": first, key: "New"})).unwrap();
+            h.run_steps(3);
+            assert_eq!(boxes(h.state())[at], "New", "{key} follows the page");
         }
     }
 
